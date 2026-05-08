@@ -15,7 +15,7 @@ code/corrosion_visual_app.py
 4. In **Advanced settings -> Secrets**, set:
 
 ```toml
-CORROSION_CHECKPOINT_URL = "https://your-host/best_model.pth"
+CORROSION_CHECKPOINT_URL = "https://github.com/binghubli/-Steel-Corrosion-Detection/releases/download/v1.0/best_model.pth"
 CORROSION_CHECKPOINT_SHA256 = "C59EFE89CE34EC801E1A2D290A9F414AE2AE50BC49286263452CC431DD21D2BD"
 ```
 
