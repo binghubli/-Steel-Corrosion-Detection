@@ -22,6 +22,10 @@ from app_inference_utils import (
 )
 
 
+SINGLE_RESULT_KEY = "single_detection_result"
+BATCH_RESULT_KEY = "batch_detection_result"
+
+
 st.set_page_config(
     page_title="钢板腐蚀检测与深度分析",
     page_icon="",
@@ -110,7 +114,38 @@ def sidebar_settings() -> tuple[str, str, InferenceSettings]:
     return checkpoint, device_choice, settings
 
 
-def display_result(filename: str, result: dict) -> None:
+def uploaded_identity(uploaded) -> str:
+    return f"{uploaded.name}:{getattr(uploaded, 'size', 0)}"
+
+
+def settings_signature(checkpoint: str, device_choice: str, settings: InferenceSettings) -> tuple:
+    return (
+        checkpoint,
+        device_choice,
+        settings.threshold,
+        settings.tile_size,
+        settings.stride,
+        settings.max_predict_side,
+        settings.crop_mode,
+        settings.manual_box,
+        settings.min_component_area,
+        settings.amp,
+    )
+
+
+def result_zip(filename: str, result: dict) -> bytes:
+    buffer = io.BytesIO()
+    stem = Path(filename).stem
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(f"{stem}_annotated.png", image_bytes(result["annotated"]))
+        zf.writestr(f"{stem}_probability.png", image_bytes(result["probability"]))
+        zf.writestr(f"{stem}_mask.png", image_bytes(result["mask"]))
+        zf.writestr(f"{stem}_depth.png", image_bytes(result["depth"]))
+        zf.writestr(f"{stem}_analysis.json", json_bytes(result["summary"]))
+    return buffer.getvalue()
+
+
+def display_result(filename: str, result: dict, key_prefix: str) -> None:
     summary = result["summary"]
     st.subheader(f"检测结果：{filename}")
     cols = st.columns(5)
@@ -144,12 +179,55 @@ def display_result(filename: str, result: dict) -> None:
             st.info("当前阈值下未检测到达到最小面积要求的连通腐蚀斑块。")
     with tab_export:
         stem = Path(filename).stem
-        c1, c2, c3, c4, c5 = st.columns(5)
-        c1.download_button("下载标注图", image_bytes(result["annotated"]), f"{stem}_annotated.png", "image/png")
-        c2.download_button("下载概率图", image_bytes(result["probability"]), f"{stem}_probability.png", "image/png")
-        c3.download_button("下载掩膜图", image_bytes(result["mask"]), f"{stem}_mask.png", "image/png")
-        c4.download_button("下载深度图", image_bytes(result["depth"]), f"{stem}_depth.png", "image/png")
-        c5.download_button("下载 JSON", json_bytes(summary), f"{stem}_analysis.json", "application/json")
+        c1, c2, c3, c4, c5, c6 = st.columns(6)
+        c1.download_button(
+            "下载标注图",
+            image_bytes(result["annotated"]),
+            f"{stem}_annotated.png",
+            "image/png",
+            key=f"{key_prefix}_annotated",
+            on_click="ignore",
+        )
+        c2.download_button(
+            "下载概率图",
+            image_bytes(result["probability"]),
+            f"{stem}_probability.png",
+            "image/png",
+            key=f"{key_prefix}_probability",
+            on_click="ignore",
+        )
+        c3.download_button(
+            "下载掩膜图",
+            image_bytes(result["mask"]),
+            f"{stem}_mask.png",
+            "image/png",
+            key=f"{key_prefix}_mask",
+            on_click="ignore",
+        )
+        c4.download_button(
+            "下载深度图",
+            image_bytes(result["depth"]),
+            f"{stem}_depth.png",
+            "image/png",
+            key=f"{key_prefix}_depth",
+            on_click="ignore",
+        )
+        c5.download_button(
+            "下载 JSON",
+            json_bytes(summary),
+            f"{stem}_analysis.json",
+            "application/json",
+            key=f"{key_prefix}_json",
+            on_click="ignore",
+        )
+        c6.download_button(
+            "下载全部",
+            result_zip(filename, result),
+            f"{stem}_all_results.zip",
+            "application/zip",
+            key=f"{key_prefix}_all",
+            on_click="ignore",
+        )
 
 
 def make_zip(results: list[tuple[str, dict]], rows: list[dict]) -> bytes:
@@ -166,7 +244,7 @@ def make_zip(results: list[tuple[str, dict]], rows: list[dict]) -> bytes:
     return buffer.getvalue()
 
 
-def run_single(model, device, settings: InferenceSettings) -> None:
+def run_single(model, device, checkpoint: str, device_choice: str, settings: InferenceSettings) -> None:
     uploaded = st.file_uploader(
         "上传需要检测的钢板图像",
         type=["jpg", "jpeg", "png", "bmp", "tif", "tiff"],
@@ -181,13 +259,53 @@ def run_single(model, device, settings: InferenceSettings) -> None:
         st.error(f"图像读取失败：{exc}")
         return
 
+    input_id = uploaded_identity(uploaded)
+    signature = settings_signature(checkpoint, device_choice, settings)
     if st.button("开始检测", type="primary", width="stretch"):
         with st.spinner("正在推理并生成可视化结果..."):
             result = analyze_image(model, device, image, settings)
-        display_result(uploaded.name, result)
+        # Keep the result visible after download widgets trigger Streamlit reruns.
+        st.session_state[SINGLE_RESULT_KEY] = {
+            "filename": uploaded.name,
+            "input_id": input_id,
+            "signature": signature,
+            "result": result,
+        }
+
+    saved = st.session_state.get(SINGLE_RESULT_KEY)
+    if saved and saved["input_id"] == input_id and saved["signature"] == signature:
+        display_result(saved["filename"], saved["result"], "single")
+    elif saved:
+        st.info("当前上传文件或参数已改变，请重新点击“开始检测”生成新的结果。")
 
 
-def run_batch(model, device, settings: InferenceSettings) -> None:
+def display_batch_results(rows: list[dict], results: list[tuple[str, dict]], zip_bytes: bytes) -> None:
+    st.subheader("批量检测汇总")
+    st.dataframe(rows, width="stretch", hide_index=True)
+    c1, c2 = st.columns(2)
+    c1.download_button(
+        "下载 CSV 汇总表",
+        rows_to_csv_bytes(rows),
+        "corrosion_batch_summary.csv",
+        "text/csv",
+        key="batch_summary_csv",
+        on_click="ignore",
+    )
+    c2.download_button(
+        "批量下载全部结果图",
+        zip_bytes,
+        "corrosion_batch_results.zip",
+        "application/zip",
+        key="batch_results_zip",
+        on_click="ignore",
+    )
+    if results:
+        st.subheader("结果预览")
+        for index, (filename, result) in enumerate(results[:5], start=1):
+            display_result(filename, result, f"batch_preview_{index}")
+
+
+def run_batch(model, device, checkpoint: str, device_choice: str, settings: InferenceSettings) -> None:
     uploaded_files = st.file_uploader(
         "批量上传钢板图像",
         type=["jpg", "jpeg", "png", "bmp", "tif", "tiff"],
@@ -196,6 +314,8 @@ def run_batch(model, device, settings: InferenceSettings) -> None:
     if not uploaded_files:
         st.info("请上传多张图像进行批量检测。")
         return
+    input_ids = [uploaded_identity(uploaded) for uploaded in uploaded_files]
+    signature = settings_signature(checkpoint, device_choice, settings)
     if st.button("开始批量检测", type="primary", width="stretch"):
         rows: list[dict] = []
         results: list[tuple[str, dict]] = []
@@ -214,15 +334,19 @@ def run_batch(model, device, settings: InferenceSettings) -> None:
             results.append((uploaded.name, result))
             progress.progress(i / len(uploaded_files))
         status.write("批量检测完成。")
-        st.subheader("批量检测汇总")
-        st.dataframe(rows, width="stretch", hide_index=True)
-        c1, c2 = st.columns(2)
-        c1.download_button("下载 CSV 汇总表", rows_to_csv_bytes(rows), "corrosion_batch_summary.csv", "text/csv")
-        c2.download_button("下载结果压缩包", make_zip(results, rows), "corrosion_batch_results.zip", "application/zip")
-        if results:
-            st.subheader("结果预览")
-            for filename, result in results[:5]:
-                display_result(filename, result)
+        st.session_state[BATCH_RESULT_KEY] = {
+            "input_ids": input_ids,
+            "signature": signature,
+            "rows": rows,
+            "results": results,
+            "zip_bytes": make_zip(results, rows),
+        }
+
+    saved = st.session_state.get(BATCH_RESULT_KEY)
+    if saved and saved["input_ids"] == input_ids and saved["signature"] == signature:
+        display_batch_results(saved["rows"], saved["results"], saved["zip_bytes"])
+    elif saved:
+        st.info("当前批量文件或参数已改变，请重新点击“开始批量检测”生成新的结果。")
 
 
 def model_info(checkpoint: str, device_choice: str, settings: InferenceSettings) -> None:
@@ -265,9 +389,9 @@ def main() -> None:
 
     page = st.tabs(["单图检测", "批量检测", "模型说明"])
     with page[0]:
-        run_single(model, device, settings)
+        run_single(model, device, checkpoint, device_choice, settings)
     with page[1]:
-        run_batch(model, device, settings)
+        run_batch(model, device, checkpoint, device_choice, settings)
     with page[2]:
         model_info(checkpoint, device_choice, settings)
 
